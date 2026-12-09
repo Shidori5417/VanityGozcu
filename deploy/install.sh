@@ -49,11 +49,13 @@ else
     echo "wrote example config to $config"
 fi
 
-install -d -o root -g "$APP_USER" -m 750 "$ENV_DIR"
+install -d -o root -g root -m 700 "$ENV_DIR"
 if [ -e "$ENV_FILE" ]; then
+    chown root:root "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
     echo "keeping existing $ENV_FILE"
 else
-    install -o "$APP_USER" -g "$APP_USER" -m 600 "$script_dir/env.example" "$ENV_FILE"
+    install -o root -g root -m 600 "$script_dir/env.example" "$ENV_FILE"
     echo "wrote empty secrets template to $ENV_FILE"
 fi
 
