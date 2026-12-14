@@ -15,7 +15,7 @@
 //! connection is closed.
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -153,6 +153,48 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> SocketError + '_ {
     }
 }
 
+/// Chooses a short parent directory for the temporary bind dir when `target` is
+/// near `SUN_LEN`. Prefers `$XDG_RUNTIME_DIR` when `target` lives inside it (so
+/// `hard_link` stays on the same filesystem), otherwise falls back to `/tmp`.
+fn fallback_parent_for(target: &Path) -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && runtime_dir.is_absolute()
+        && target.starts_with(&runtime_dir)
+        && runtime_dir.as_os_str().len() <= 64
+        && std::fs::symlink_metadata(&runtime_dir)
+            .is_ok_and(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
+    {
+        return runtime_dir;
+    }
+    PathBuf::from("/tmp")
+}
+
+/// Atomically creates a private (`0700`) directory with an unpredictable name
+/// under `parent` using `mkdir` (never following an existing symlink).
+fn create_private_fallback_dir(parent: &Path) -> io::Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 16;
+    for _ in 0..MAX_ATTEMPTS {
+        let dir = parent.join(format!(".vg-{:016x}", rand::random::<u64>()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&dir)?;
+                if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                    return Err(io::Error::other("fallback path is not a regular directory"));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique fallback socket directory",
+    ))
+}
+
 /// Binds `path` with mode 0600. A leftover socket file is removed only when nobody
 /// answers on it; a live one yields [`SocketError::AlreadyRunning`].
 pub async fn bind(path: &Path) -> Result<SocketListener, SocketError> {
@@ -194,14 +236,8 @@ pub async fn bind(path: &Path) -> Result<SocketListener, SocketError> {
     let (listener, tmp, fallback_dir) = match UnixListener::bind(&local_tmp) {
         Ok(listener) => (listener, local_tmp, None),
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-            let fallback_dir = PathBuf::from(format!("/tmp/.vg-{:x}-{seq:x}", std::process::id()));
-            let _ = tokio::fs::remove_dir_all(&fallback_dir).await;
-            tokio::fs::create_dir_all(&fallback_dir)
-                .await
-                .map_err(io_err(&fallback_dir))?;
-            tokio::fs::set_permissions(&fallback_dir, std::fs::Permissions::from_mode(0o700))
-                .await
-                .map_err(io_err(&fallback_dir))?;
+            let parent = fallback_parent_for(path);
+            let fallback_dir = create_private_fallback_dir(&parent).map_err(io_err(&parent))?;
             let fallback_tmp = fallback_dir.join("s");
             let listener = UnixListener::bind(&fallback_tmp).map_err(|bind_err| {
                 let _ = std::fs::remove_dir_all(&fallback_dir);
@@ -685,5 +721,16 @@ pub(crate) mod tests {
         assert!(probe(&path).await);
         drop(listener);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn fallback_dir_is_private_regular_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = create_private_fallback_dir(base.path()).unwrap();
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

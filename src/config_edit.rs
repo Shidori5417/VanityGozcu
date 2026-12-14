@@ -74,9 +74,13 @@ fn targets_mut(doc: &mut DocumentMut) -> Result<&mut ArrayOfTables, ConfigEditEr
 /// Appends a `[[targets]]` entry for the (already normalized) `code`, creating the
 /// file if it does not exist.
 pub fn add_target(path: &Path, code: &str) -> Result<(), ConfigEditError> {
+    let needle = code.to_lowercase();
     let mut doc = load(path)?;
     let targets = targets_mut(&mut doc)?;
-    if targets.iter().any(|t| code_of(t).as_deref() == Some(code)) {
+    if targets
+        .iter()
+        .any(|t| code_of(t).as_deref() == Some(needle.as_str()))
+    {
         return Err(ConfigEditError::AlreadyPresent(code.to_owned()));
     }
     let mut table = Table::new();
@@ -87,11 +91,12 @@ pub fn add_target(path: &Path, code: &str) -> Result<(), ConfigEditError> {
 
 /// Removes the `[[targets]]` entry whose code equals `code` (case-insensitively).
 pub fn remove_target(path: &Path, code: &str) -> Result<(), ConfigEditError> {
+    let needle = code.to_lowercase();
     let mut doc = load(path)?;
     let targets = targets_mut(&mut doc)?;
     let index = targets
         .iter()
-        .position(|t| code_of(t).as_deref() == Some(code))
+        .position(|t| code_of(t).as_deref() == Some(needle.as_str()))
         .ok_or_else(|| ConfigEditError::NotFound(code.to_owned()))?;
     targets.remove(index);
     save(path, &doc)
@@ -118,13 +123,14 @@ pub fn set_auto_claim_enabled(path: &Path, enabled: bool) -> Result<(), ConfigEd
     save(path, &doc)
 }
 
-/// Sets `auto_claim = flag` on the `[[targets]]` entry for `code`.
+/// Sets `auto_claim = flag` on the `[[targets]]` entry for `code` (case-insensitively).
 pub fn set_target_auto_claim(path: &Path, code: &str, flag: bool) -> Result<(), ConfigEditError> {
+    let needle = code.to_lowercase();
     let mut doc = load(path)?;
     let targets = targets_mut(&mut doc)?;
     let table = targets
         .iter_mut()
-        .find(|t| code_of(t).as_deref() == Some(code))
+        .find(|t| code_of(t).as_deref() == Some(needle.as_str()))
         .ok_or_else(|| ConfigEditError::NotFound(code.to_owned()))?;
     set_bool(table, "auto_claim", flag);
     save(path, &doc)
@@ -282,5 +288,21 @@ code = \"beta\"
             set_target_auto_claim(&path, "nope", true),
             Err(ConfigEditError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn remove_and_auto_claim_match_code_case_insensitively() {
+        let (_dir, path) = write_sample();
+        assert!(matches!(
+            add_target(&path, "ALPHA"),
+            Err(ConfigEditError::AlreadyPresent(_))
+        ));
+        set_target_auto_claim(&path, "ALPHA", true).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let loaded = Config::parse(&raw, Secrets::default()).unwrap();
+        assert_eq!(loaded.config.targets[0].auto_claim, Some(true));
+
+        remove_target(&path, "ALPHA").unwrap();
+        assert_eq!(codes(&path), ["beta"]);
     }
 }
