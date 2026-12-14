@@ -15,6 +15,13 @@ use crate::model::CheckResult;
 const DEFAULT_BUCKET: &str = "default";
 const MAX_BURST: u32 = 10;
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+/// Upper bound on any single pause derived from server headers/bodies so a
+/// malformed or hostile `Retry-After` cannot panic or stall indefinitely.
+const MAX_PAUSE: Duration = Duration::from_secs(3600);
+
+fn pause_deadline(duration: Duration) -> Option<Instant> {
+    Instant::now().checked_add(duration.min(MAX_PAUSE))
+}
 
 /// Rate limit headers of a response (`X-RateLimit-*`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -110,23 +117,32 @@ impl RateLimiter {
         }
     }
 
-    /// Makes every check wait for `duration` (extends an existing pause, never shortens it).
+    /// Makes every check wait for `duration` (clamped to [`MAX_PAUSE`]; extends
+    /// an existing pause, never shortens it).
     pub fn pause_global(&self, duration: Duration) {
-        let until = Instant::now() + duration;
+        let Some(until) = pause_deadline(duration) else {
+            return;
+        };
         let mut s = self.lock();
         s.global_pause = Some(s.global_pause.map_or(until, |cur| cur.max(until)));
     }
 
-    /// Pauses one Discord bucket until it resets.
+    /// Records a reset pause for `bucket` (clamped to [`MAX_PAUSE`]).
+    ///
+    /// Because all checks share this limiter, any active bucket pause blocks
+    /// every [`Self::acquire`] caller until the latest pause expires.
     pub fn pause_bucket(&self, bucket: &str, duration: Duration) {
-        let until = Instant::now() + duration;
+        let Some(until) = pause_deadline(duration) else {
+            return;
+        };
         let mut s = self.lock();
         let entry = s.bucket_pauses.entry(bucket.to_owned()).or_insert(until);
         *entry = (*entry).max(until);
     }
 
-    /// Feeds a response back: any 429 pauses everything, an exhausted bucket pauses
-    /// until its reset.
+    /// Feeds a response back: any 429 pauses all checks globally, and an
+    /// exhausted bucket records a bucket pause (which also pauses all
+    /// [`Self::acquire`] callers until it resets).
     pub fn observe(&self, result: &CheckResult, headers: &RateHeaders) {
         if let CheckResult::RateLimited { retry_after, .. } = result {
             self.pause_global(*retry_after);
@@ -265,5 +281,39 @@ mod tests {
             backoff_delay(Duration::from_secs(600), 2, max),
             Duration::from_secs(600)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn huge_retry_after_does_not_panic_and_is_clamped() {
+        let rl = RateLimiter::with_burst(6000, 10);
+        let huge_f64 = Duration::try_from_secs_f64(1e18).unwrap();
+        let start = Instant::now();
+
+        rl.pause_global(Duration::MAX);
+        rl.pause_bucket("vanity-url", huge_f64);
+        rl.observe(
+            &CheckResult::RateLimited {
+                retry_after: Duration::from_secs(u64::MAX / 2),
+                global: true,
+            },
+            &RateHeaders {
+                bucket: Some("invites".into()),
+                remaining: Some(0),
+                reset_after: Some(Duration::MAX),
+            },
+        );
+
+        rl.acquire().await;
+        assert!(start.elapsed() >= MAX_PAUSE);
+        assert!(start.elapsed() < MAX_PAUSE + Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bucket_pause_blocks_shared_acquire_callers() {
+        let rl = RateLimiter::with_burst(6000, 10);
+        let start = Instant::now();
+        rl.pause_bucket("vanity-url", Duration::from_secs(4));
+        rl.acquire().await;
+        assert!(start.elapsed() >= Duration::from_secs(4));
     }
 }
